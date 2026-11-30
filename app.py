@@ -1,8 +1,11 @@
+import hmac
 import io
 import json
+import logging
 import random
 import re
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Deque, Dict, List, Optional, Set, Tuple
 
@@ -21,6 +24,8 @@ st.set_page_config(page_title="Lab Cleaning Scheduler", layout="wide")
 
 LOCAL_CONFIG_PATH = Path("cleaning_config.json")
 SHEET_TAB_NAME = "settings"
+HISTORY_TAB_NAME = "history"
+JAPAN_TIME = timezone(timedelta(hours=9), name="JST")
 
 DEFAULT_MEMBERS = [
     "Kawakami", "Kawano", "Yu", "Yong Sen", "Nia", "Shu",
@@ -153,7 +158,7 @@ def sheet_is_configured() -> bool:
     )
 
 
-def get_worksheet():
+def get_spreadsheet():
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
@@ -163,7 +168,11 @@ def get_worksheet():
         raise RuntimeError("Google service account secret is not configured.")
     creds = Credentials.from_service_account_info(service_account_info, scopes=scopes)
     client = gspread.authorize(creds)
-    spreadsheet = client.open(st.secrets["SPREADSHEET_NAME"])
+    return client.open(st.secrets["SPREADSHEET_NAME"])
+
+
+def get_worksheet():
+    spreadsheet = get_spreadsheet()
     try:
         worksheet = spreadsheet.worksheet(SHEET_TAB_NAME)
     except Exception:
@@ -393,6 +402,77 @@ def make_png_bytes(df: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
+def append_schedule_history(created_at: str, df: pd.DataFrame) -> None:
+    try:
+        if not sheet_is_configured():
+            logging.warning("Cleaning history was skipped because Google Sheets is not configured.")
+            return
+        spreadsheet = get_spreadsheet()
+        try:
+            worksheet = spreadsheet.worksheet(HISTORY_TAB_NAME)
+        except gspread.exceptions.WorksheetNotFound:
+            try:
+                worksheet = spreadsheet.add_worksheet(title=HISTORY_TAB_NAME, rows=100, cols=2)
+            except gspread.exceptions.APIError:
+                # Another request may already have created the tab.
+                worksheet = spreadsheet.worksheet(HISTORY_TAB_NAME)
+            worksheet.update("A1:B1", [["created_at_jst", "schedule"]])
+        schedule = json.dumps(df.to_dict(orient="records"), ensure_ascii=False)
+        worksheet.append_row([created_at, schedule], value_input_option="RAW", table_range="A2:B")
+    except Exception:
+        logging.exception("Could not save the cleaning schedule history.")
+
+
+def show_admin_history() -> None:
+    st.title("掃除当番の履歴")
+    try:
+        admin_password = st.secrets.get("ADMIN_HISTORY_PASSWORD")
+    except FileNotFoundError:
+        admin_password = None
+    if not isinstance(admin_password, str) or not admin_password:
+        st.error("管理者パスワードが設定されていません。")
+        return
+
+    if not st.session_state.get("history_admin_authenticated"):
+        with st.form("history_admin_login", clear_on_submit=True):
+            entered_password = st.text_input("管理者パスワード", type="password")
+            submitted = st.form_submit_button("ログイン")
+        if submitted:
+            if hmac.compare_digest(entered_password.encode("utf-8"), admin_password.encode("utf-8")):
+                st.session_state["history_admin_authenticated"] = True
+                st.rerun()
+            st.error("パスワードが違います。")
+        return
+
+    if st.button("ログアウト"):
+        st.session_state.pop("history_admin_authenticated", None)
+        st.rerun()
+
+    try:
+        if not sheet_is_configured():
+            st.error("履歴を表示するには Google スプレッドシート連携が必要です。")
+            return
+        worksheet = get_spreadsheet().worksheet(HISTORY_TAB_NAME)
+        rows = worksheet.get_values("A2:B")
+    except gspread.exceptions.WorksheetNotFound:
+        rows = []
+    except Exception:
+        logging.exception("Could not read the cleaning schedule history.")
+        st.error("履歴を読み込めませんでした。")
+        return
+
+    if not rows:
+        st.info("まだ履歴がありません。")
+        return
+
+    for created_at, schedule in reversed([row for row in rows if len(row) == 2]):
+        with st.expander(created_at):
+            try:
+                st.dataframe(pd.DataFrame(json.loads(schedule)), hide_index=True)
+            except (ValueError, TypeError):
+                st.warning("この当番表を表示できませんでした。")
+
+
 def apply_base_style():
     st.markdown(
         """
@@ -434,6 +514,11 @@ def apply_pc_style():
 
 
 apply_base_style()
+if st.query_params.get("admin") == "1":
+    show_admin_history()
+    st.stop()
+
+st.session_state.pop("history_admin_authenticated", None)
 config = load_config()
 
 st.title("🧹 Cleaning Duty Scheduler")
@@ -514,6 +599,7 @@ if save_only:
     st.success(msg)
 
 if generate:
+    created_at = datetime.now(JAPAN_TIME).isoformat(timespec="seconds")
     msg = save_config(members, group_A_list, group_B_list)
     assigned, counts, warnings, unfilled, available_members = assign_schedule(
         members=members,
@@ -535,6 +621,7 @@ if generate:
         "available_members": available_members,
         "save_msg": msg,
     }
+    append_schedule_history(created_at, df)
 
 if st.session_state["last_result"] is not None:
     result = st.session_state["last_result"]
