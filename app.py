@@ -590,17 +590,6 @@ def show_admin_history() -> None:
         return
 
     st.subheader("管理者操作")
-    with st.expander("本日の抽選履歴を削除"):
-        st.caption("本日の当番表をすべて削除し、次回は新しく抽選します。")
-        confirm = st.checkbox("本日の履歴を削除することを確認", key="delete_today_confirm")
-        if st.button("本日の履歴を削除", disabled=not confirm):
-            try:
-                if delete_history_entries(set(), today_only=True):
-                    st.rerun()
-                st.info("本日の抽選履歴はありません。")
-            except Exception:
-                logging.exception("Could not delete today's history.")
-                st.error("削除に失敗しました。")
     with st.expander("ペナルティをリセット"):
         st.caption("過去の当番表は残し、今後の新規抽選ではリセット前の履歴を考慮しません。保存済みの本日の結果は変わりません。")
         confirm = st.checkbox("ペナルティをリセットすることを確認", key="penalty_reset_confirm")
