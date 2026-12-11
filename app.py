@@ -503,7 +503,7 @@ def delete_history_entries(targets, today_only=False):
         worksheet, rows = read_history()
         today = datetime.now(JAPAN_TIME).date().isoformat()
         indices = [i for i, row in enumerate(rows, 2)
-                   if row[1] and (row[0][:10] == today if today_only else tuple(row) in targets)]
+                   if (row[1] and row[0][:10] == today if today_only else tuple(row) in targets)]
         if not indices:
             return False
         # Invalidate today's cached draws only if a current-day draw is removed.
@@ -515,7 +515,7 @@ def delete_history_entries(targets, today_only=False):
         else:
             for i in indices:
                 row = rows[i-2]
-                if row[0][:10] == today:
+                if row[1] and row[0][:10] == today:
                     worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"),
                                           "", row[2], "redraw_condition:" + secrets.token_hex(16)],
                                          value_input_option="RAW", table_range="A2:D")
@@ -600,10 +600,7 @@ def show_admin_history() -> None:
             if event == "penalty_reset":
                 st.caption("この時点より前の担当履歴はペナルティ計算から除外されます。")
                 continue
-            if event == "reset":
-                st.caption("この時点で本日の抽選結果がリセットされました。")
-                continue
-            if schedule:
+            if schedule or event == "reset":
                 confirm = st.checkbox("この履歴を削除することを確認", key=f"delete_confirm_{index}")
                 if st.button("この履歴を削除", key=f"delete_row_{index}", disabled=not confirm):
                     try:
@@ -612,6 +609,9 @@ def show_admin_history() -> None:
                     except Exception:
                         logging.exception("Could not delete history entry.")
                         st.error("削除に失敗しました。")
+            if event == "reset":
+                st.caption("この時点で本日の抽選結果がリセットされました。")
+                continue
             st.markdown("**掃除当番表**")
             try:
                 table = pd.DataFrame(json.loads(schedule))
