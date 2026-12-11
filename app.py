@@ -7,10 +7,10 @@ import json
 import logging
 import random
 import re
-from collections import defaultdict, deque
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import matplotlib.pyplot as plt
 import pandas as pd
@@ -294,36 +294,6 @@ def build_slots(counts: Dict[str, int], has_liquid: bool) -> List[str]:
     return slots
 
 
-def pick_candidate(
-    dq: Deque[str],
-    used_this_round: Set[str],
-    task_name: str,
-    required_group: Optional[Set[str]] = None,
-    preferred: Optional[Set[str]] = None,
-    blacklist: Optional[Set[str]] = None,
-) -> Tuple[Optional[str], Deque[str]]:
-    blacklist = blacklist or set()
-    candidate_orders = []
-    if preferred:
-        pref_list = [m for m in dq if m in preferred]
-        rest_list = [m for m in dq if m not in preferred]
-        candidate_orders.append(pref_list + rest_list)
-    candidate_orders.append(list(dq))
-    for order in candidate_orders:
-        tmp = deque(order)
-        for _ in range(len(tmp)):
-            cand = tmp[0]
-            tmp.rotate(-1)
-            if cand in used_this_round:
-                continue
-            if cand in blacklist:
-                continue
-            if required_group and cand not in required_group:
-                continue
-            return cand, tmp
-    return None, dq
-
-
 def assign_schedule(
     members: List[str],
     unavailable: Set[str],
@@ -417,6 +387,7 @@ def make_schedule_dataframe(assigned: Dict[str, List[str]], has_liquid: bool) ->
     return pd.DataFrame(rows)
 
 
+@st.cache_data(max_entries=32, show_spinner=False)
 def make_png_bytes(df: pd.DataFrame) -> bytes:
     height = max(4.0, 0.48 * len(df) + 1.2)
     fig, ax = plt.subplots(figsize=(8.5, height))
@@ -455,8 +426,10 @@ def read_history():
     worksheet = history_sheet()
     if worksheet.col_count < 4:
         worksheet.add_cols(4 - worksheet.col_count)
-    worksheet.update("C1:D1", [["conditions", "event"]])
-    return worksheet, [row + [""]*(4-len(row)) for row in worksheet.get_values("A2:D")]
+    values = worksheet.get_values("A1:D")
+    if not values or values[0][2:4] != ["conditions", "event"]:
+        worksheet.update("C1:D1", [["conditions", "event"]])
+    return worksheet, [row + [""]*(4-len(row)) for row in values[1:]]
 
 
 def week_key(day):
@@ -608,9 +581,16 @@ def show_admin_history() -> None:
         st.info("まだ履歴がありません。")
         return
 
-    for index, (created_at, schedule, conditions, event) in reversed(list(enumerate(rows))):
-        if event == "redraw" or event.startswith("redraw_condition:"):
-            continue
+    visible_rows = [(i, row) for i, row in reversed(list(enumerate(rows)))
+                    if row[3] != "redraw" and not row[3].startswith("redraw_condition:")]
+    if not visible_rows:
+        st.info("まだ履歴がありません。")
+        return
+    page_size = 15
+    page_count = (len(visible_rows) + page_size - 1) // page_size
+    page = st.selectbox("履歴ページ（新しい順）", range(1, page_count + 1)) if page_count > 1 else 1
+    st.caption(f"全 {len(visible_rows)} 件")
+    for index, (created_at, schedule, conditions, event) in visible_rows[(page-1)*page_size:page*page_size]:
         try:
             label = datetime.fromisoformat(created_at).astimezone(JAPAN_TIME).strftime("%Y/%m/%d %H:%M:%S")
         except (ValueError, TypeError):
@@ -771,8 +751,8 @@ if not group_A.isdisjoint(group_B):
     st.error("Group A と Group B は重複しないようにしてください。")
     st.stop()
 
-group_A_eff = (group_A - unavailable) - EXCLUDED_SR
-group_B_eff = (group_B - unavailable) - EXCLUDED_SR
+group_A_eff = (group_A & set(members)) - unavailable - EXCLUDED_SR
+group_B_eff = (group_B & set(members)) - unavailable - EXCLUDED_SR
 
 if len(group_A_eff) < 1 or len(group_B_eff) < 1:
     st.error("Student Room のA/Bグループの有効メンバーが足りません。")
@@ -794,7 +774,10 @@ if save_only:
 
 if generate:
     created_at = datetime.now(JAPAN_TIME).isoformat(timespec="seconds")
-    msg = save_config(members, group_A_list, group_B_list)
+    if {"members": members, "group_A": group_A_list, "group_B": group_B_list} == config:
+        msg = "メンバー設定に変更はありません。"
+    else:
+        msg = save_config(members, group_A_list, group_B_list)
     args = dict(members=members, unavailable=unavailable, monday_unavail=monday_unavail,
                 friday_unavail=friday_unavail, group_A_eff=group_A_eff,
                 group_B_eff=group_B_eff, has_liquid=has_liquid)
