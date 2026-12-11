@@ -1,4 +1,7 @@
 import hmac
+import hashlib
+import secrets
+import threading
 import io
 import json
 import logging
@@ -329,6 +332,8 @@ def assign_schedule(
     group_A_eff: Set[str],
     group_B_eff: Set[str],
     has_liquid: bool,
+    seed: int,
+    history: list,
 ) -> Tuple[Dict[str, List[str]], Dict[str, int], List[str], List[str], List[str]]:
     available_members = [m for m in members if m not in unavailable]
     if not available_members:
@@ -336,42 +341,68 @@ def assign_schedule(
         st.stop()
     counts, warnings = adapt_counts(len(available_members), has_liquid)
     slots = build_slots(counts, has_liquid)
-    dq_list = sorted(available_members)
-    random.shuffle(dq_list)
-    dq = deque(dq_list)
-    assigned = defaultdict(list)
-    used = set()
-    unfilled = []
-    base_blacklist = set(unavailable)
-    for slot in slots:
-        if slot == "Student Room (A)":
-            preferred = monday_unavail & group_A_eff
-            cand, dq = pick_candidate(dq, used, "Student Room", required_group=group_A_eff, preferred=preferred if preferred else None, blacklist=base_blacklist | EXCLUDED_SR)
-            if cand:
-                assigned["Student Room"].append(cand)
-                used.add(cand)
-            else:
-                unfilled.append(slot)
-            continue
-        if slot == "Student Room (B)":
-            preferred = monday_unavail & group_B_eff
-            cand, dq = pick_candidate(dq, used, "Student Room", required_group=group_B_eff, preferred=preferred if preferred else None, blacklist=base_blacklist | EXCLUDED_SR)
-            if cand:
-                assigned["Student Room"].append(cand)
-                used.add(cand)
-            else:
-                unfilled.append(slot)
-            continue
-        preferred = monday_unavail if slot in MONDAY_PRIORITY_TASKS else None
-        blacklist = set(base_blacklist)
-        if slot in FRIDAY_BLOCK_TASKS:
-            blacklist |= friday_unavail
-        cand, dq = pick_candidate(dq, used, slot, preferred=preferred, blacklist=blacklist)
-        if cand:
-            assigned[slot].append(cand)
-            used.add(cand)
-        else:
+    rng = random.Random(seed)
+    people = sorted(available_members)
+    # Minimum-cost assignment via rectangular Hungarian algorithm.
+    # Dummy columns allow unfilled slots only when necessary.
+    def cost(slot, person):
+        task = "Student Room" if slot.startswith("Student Room") else slot
+        if person is None:
+            return 1000000 + rng.randrange(100)
+        if slot == "Student Room (A)" and person not in group_A_eff:
+            return 100000000
+        if slot == "Student Room (B)" and person not in group_B_eff:
+            return 100000000
+        if task in FRIDAY_BLOCK_TASKS and person in friday_unavail:
+            return 100000000
+        score = 0
+        if task in MONDAY_PRIORITY_TASKS and person not in monday_unavail:
+            score += 100000
+        for age, past in enumerate(history[:12]):
+            if past.get(person) == task:
+                score += ([10000, 4000, 2000, 1000][age] if age < 4 else 0) + 100
+        return score + rng.randrange(50)
+
+    columns = people + [None] * len(slots)
+    matrix = [[cost(slot, p) for p in columns] for slot in slots]
+    n, m = len(slots), len(columns)
+    u, v, p, way = [0]*(n+1), [0]*(m+1), [0]*(m+1), [0]*(m+1)
+    for i in range(1, n+1):
+        p[0] = i
+        j0 = 0
+        minv, used_col = [float("inf")]*(m+1), [False]*(m+1)
+        while True:
+            used_col[j0] = True
+            i0, delta, j1 = p[j0], float("inf"), 0
+            for j in range(1, m+1):
+                if not used_col[j]:
+                    cur = matrix[i0-1][j-1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j], way[j] = cur, j0
+                    if minv[j] < delta:
+                        delta, j1 = minv[j], j
+            for j in range(m+1):
+                if used_col[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while j0:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+    chosen = {p[j]-1: columns[j-1] for j in range(1,m+1) if p[j]}
+    assigned, unfilled = defaultdict(list), []
+    for i, slot in enumerate(slots):
+        person = chosen.get(i)
+        if person is None:
             unfilled.append(slot)
+        else:
+            task = "Student Room" if slot.startswith("Student Room") else slot
+            assigned[task].append(person)
     return dict(assigned), counts, warnings, unfilled, available_members
 
 
@@ -402,25 +433,89 @@ def make_png_bytes(df: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
-def append_schedule_history(created_at: str, df: pd.DataFrame) -> None:
+@st.cache_resource
+def history_lock():
+    return threading.RLock()
+
+
+def history_sheet():
+    spreadsheet = get_spreadsheet()
     try:
-        if not sheet_is_configured():
-            logging.warning("Cleaning history was skipped because Google Sheets is not configured.")
-            return
-        spreadsheet = get_spreadsheet()
+        return spreadsheet.worksheet(HISTORY_TAB_NAME)
+    except gspread.exceptions.WorksheetNotFound:
         try:
+            worksheet = spreadsheet.add_worksheet(title=HISTORY_TAB_NAME, rows=100, cols=4)
+        except gspread.exceptions.APIError:
             worksheet = spreadsheet.worksheet(HISTORY_TAB_NAME)
-        except gspread.exceptions.WorksheetNotFound:
-            try:
-                worksheet = spreadsheet.add_worksheet(title=HISTORY_TAB_NAME, rows=100, cols=2)
-            except gspread.exceptions.APIError:
-                # Another request may already have created the tab.
-                worksheet = spreadsheet.worksheet(HISTORY_TAB_NAME)
-            worksheet.update("A1:B1", [["created_at_jst", "schedule"]])
-        schedule = json.dumps(df.to_dict(orient="records"), ensure_ascii=False)
-        worksheet.append_row([created_at, schedule], value_input_option="RAW", table_range="A2:B")
-    except Exception:
-        logging.exception("Could not save the cleaning schedule history.")
+        worksheet.update("A1:D1", [["created_at_jst", "schedule", "conditions", "event"]])
+        return worksheet
+
+
+def read_history():
+    worksheet = history_sheet()
+    if worksheet.col_count < 4:
+        worksheet.add_cols(4 - worksheet.col_count)
+    worksheet.update("C1:D1", [["conditions", "event"]])
+    return worksheet, [row + [""]*(4-len(row)) for row in worksheet.get_values("A2:D")]
+
+
+def week_key(day):
+    d = datetime.fromisoformat(day).date()
+    return (d - timedelta(days=d.weekday())).isoformat()
+
+
+def prior_assignments(rows, day):
+    # Actual adoption is not tracked: use latest generated table per earlier week.
+    weeks = {}
+    for stamp, schedule, conditions, event in rows:
+        if not schedule or event == "reset":
+            continue
+        try:
+            week = week_key(stamp)
+            if week >= week_key(day):
+                continue
+            mapping = {}
+            for item in json.loads(schedule):
+                for name in item["Member"].split(", "):
+                    if name and name != "-":
+                        mapping[name] = item["Cleaning Area"]
+            weeks[week] = mapping
+        except (ValueError, TypeError, KeyError):
+            continue
+    return [weeks[k] for k in sorted(weeks, reverse=True)[:12]]
+
+
+def get_or_generate(created_at, conditions, args):
+    day = created_at[:10]
+    encoded = json.dumps(conditions, sort_keys=True, ensure_ascii=False)
+    with history_lock():
+        worksheet, rows = read_history()
+        generation = 0
+        cached = None
+        for stamp, schedule, saved_conditions, event in rows:
+            if stamp[:10] != day:
+                continue
+            if event == "reset":
+                generation += 1
+                cached = None
+            elif event == "draw" and saved_conditions == encoded:
+                cached = schedule
+        if cached is not None:
+            df = pd.DataFrame(json.loads(cached))
+            available = sorted(set(args["members"]) - args["unavailable"])
+            counts, warnings = adapt_counts(len(available), args["has_liquid"])
+            unfilled = []
+            for task, count in counts.items():
+                names = df.loc[df["Cleaning Area"] == task, "Member"].tolist()
+                actual = len(names[0].split(", ")) if names and names[0] != "-" else 0
+                unfilled.extend([task]*max(0,count-actual))
+            return df, counts, warnings, unfilled, available
+        secret = st.secrets["ADMIN_HISTORY_PASSWORD"]
+        seed = int.from_bytes(hmac.new(secret.encode(), (day+"|"+str(generation)+"|"+encoded).encode(), hashlib.sha256).digest(), "big")
+        assigned, counts, warnings, unfilled, available = assign_schedule(**args, seed=seed, history=prior_assignments(rows, day))
+        df = make_schedule_dataframe(assigned, args["has_liquid"])
+        worksheet.append_row([created_at, json.dumps(df.to_dict(orient="records"), ensure_ascii=False), encoded, "draw"], value_input_option="RAW", table_range="A2:D")
+        return df, counts, warnings, unfilled, available
 
 
 def show_admin_history() -> None:
@@ -452,8 +547,8 @@ def show_admin_history() -> None:
         if not sheet_is_configured():
             st.error("履歴を表示するには Google スプレッドシート連携が必要です。")
             return
-        worksheet = get_spreadsheet().worksheet(HISTORY_TAB_NAME)
-        rows = worksheet.get_values("A2:B")
+        with history_lock():
+            worksheet, rows = read_history()
     except gspread.exceptions.WorksheetNotFound:
         rows = []
     except Exception:
@@ -461,12 +556,26 @@ def show_admin_history() -> None:
         st.error("履歴を読み込めませんでした。")
         return
 
+    confirm = st.checkbox("本日の抽選結果をリセットすることを確認")
+    if st.button("本日の抽選結果をリセット", disabled=not confirm):
+        try:
+            with history_lock():
+                worksheet, _ = read_history()
+                worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"), "", "", "reset"], value_input_option="RAW", table_range="A2:D")
+            st.success("リセットしました。過去の履歴は保持されます。")
+            st.rerun()
+        except Exception:
+            st.error("リセットに失敗しました。")
     if not rows:
         st.info("まだ履歴がありません。")
         return
 
-    for created_at, schedule in reversed([row for row in rows if len(row) == 2]):
-        with st.expander(created_at):
+    for created_at, schedule, conditions, event in reversed(rows):
+        with st.expander(created_at + (" — リセット" if event == "reset" else "")):
+            if event == "reset":
+                continue
+            if conditions:
+                st.json(json.loads(conditions))
             try:
                 st.dataframe(pd.DataFrame(json.loads(schedule)), hide_index=True)
             except (ValueError, TypeError):
@@ -601,16 +710,17 @@ if save_only:
 if generate:
     created_at = datetime.now(JAPAN_TIME).isoformat(timespec="seconds")
     msg = save_config(members, group_A_list, group_B_list)
-    assigned, counts, warnings, unfilled, available_members = assign_schedule(
-        members=members,
-        unavailable=unavailable,
-        monday_unavail=monday_unavail,
-        friday_unavail=friday_unavail,
-        group_A_eff=group_A_eff,
-        group_B_eff=group_B_eff,
-        has_liquid=has_liquid,
-    )
-    df = make_schedule_dataframe(assigned, has_liquid)
+    args = dict(members=members, unavailable=unavailable, monday_unavail=monday_unavail,
+                friday_unavail=friday_unavail, group_A_eff=group_A_eff,
+                group_B_eff=group_B_eff, has_liquid=has_liquid)
+    conditions = {key: sorted(value) if isinstance(value, (set, list)) else value
+                  for key, value in args.items()}
+    try:
+        df, counts, warnings, unfilled, available_members = get_or_generate(created_at, conditions, args)
+    except Exception:
+        logging.exception("Could not generate persistent schedule.")
+        st.error("掃除当番を作成できませんでした。時間をおいて再試行してください。")
+        st.stop()
     png_bytes = make_png_bytes(df)
     st.session_state["last_result"] = {
         "df": df,
@@ -621,7 +731,6 @@ if generate:
         "available_members": available_members,
         "save_msg": msg,
     }
-    append_schedule_history(created_at, df)
 
 if st.session_state["last_result"] is not None:
     result = st.session_state["last_result"]
