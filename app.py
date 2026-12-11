@@ -497,28 +497,20 @@ def get_or_generate(created_at, conditions, args):
         return df, counts, warnings, unfilled, available
 
 
-def delete_history_entries(targets, today_only=False):
-    # Match full row values, not stale sheet row numbers.
+def delete_history_entries(targets):
+    # Re-read under the lock to avoid deleting a stale row number.
     with history_lock():
         worksheet, rows = read_history()
         today = datetime.now(JAPAN_TIME).date().isoformat()
-        indices = [i for i, row in enumerate(rows, 2)
-                   if (row[1] and row[0][:10] == today if today_only else tuple(row) in targets)]
+        indices = [i for i, row in enumerate(rows, 2) if tuple(row) in targets]
         if not indices:
             return False
-        # Invalidate today's cached draws only if a current-day draw is removed.
-        # Preserve other current-day results for individual deletion.
-        if today_only:
-            worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"),
-                                  "", secrets.token_hex(16), "redraw"],
-                                 value_input_option="RAW", table_range="A2:D")
-        else:
-            for i in indices:
-                row = rows[i-2]
-                if row[1] and row[0][:10] == today:
-                    worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"),
-                                          "", row[2], "redraw_condition:" + secrets.token_hex(16)],
-                                         value_input_option="RAW", table_range="A2:D")
+        for i in indices:
+            row = rows[i-2]
+            if row[1] and row[0][:10] == today:
+                worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"),
+                                      "", row[2], "redraw_condition:" + secrets.token_hex(16)],
+                                     value_input_option="RAW", table_range="A2:D")
         for i in reversed(indices):
             worksheet.delete_rows(i)
         return True
@@ -569,7 +561,9 @@ def show_admin_history() -> None:
         if st.button("ペナルティをリセット", disabled=not confirm):
             try:
                 with history_lock():
-                    worksheet, _ = read_history()
+                    worksheet = history_sheet()
+                    if worksheet.col_count < 4:
+                        worksheet.add_cols(4 - worksheet.col_count)
                     worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"), "", "", "penalty_reset"],
                                          value_input_option="RAW", table_range="A2:D")
                 st.rerun()
