@@ -571,15 +571,47 @@ def show_admin_history() -> None:
         return
 
     for created_at, schedule, conditions, event in reversed(rows):
-        with st.expander(created_at + (" — リセット" if event == "reset" else "")):
+        try:
+            label = datetime.fromisoformat(created_at).astimezone(JAPAN_TIME).strftime("%Y/%m/%d %H:%M:%S")
+        except (ValueError, TypeError):
+            label = created_at
+        with st.expander(label + (" — リセット" if event == "reset" else "")):
             if event == "reset":
+                st.caption("この時点で本日の抽選結果がリセットされました。")
                 continue
-            if conditions:
-                st.json(json.loads(conditions))
+            st.markdown("**掃除当番表**")
             try:
-                st.dataframe(pd.DataFrame(json.loads(schedule)), hide_index=True)
-            except (ValueError, TypeError):
+                table = pd.DataFrame(json.loads(schedule))
+                st.table(table.set_index("Cleaning Area"))
+            except (ValueError, TypeError, KeyError):
                 st.warning("この当番表を表示できませんでした。")
+            st.divider()
+            st.markdown("**抽選条件**")
+            if not conditions:
+                st.caption("この履歴には抽選条件が保存されていません。")
+                continue
+            try:
+                data = json.loads(conditions)
+                for key, title in [
+                    ("unavailable", "完全欠席"),
+                    ("monday_unavail", "月曜日の欠席"),
+                    ("friday_unavail", "金曜日の欠席"),
+                ]:
+                    names = data.get(key, [])
+                    st.markdown("**" + title + "（" + str(len(names)) + "人）**")
+                    st.write("、".join(names) if names else "なし")
+                st.write("Liquid Waste：あり" if data.get("has_liquid") else "Liquid Waste：なし")
+                st.divider()
+                for key, title in [
+                    ("members", "登録メンバー"),
+                    ("group_A_eff", "Student Room A（有効メンバー）"),
+                    ("group_B_eff", "Student Room B（有効メンバー）"),
+                ]:
+                    names = data.get(key, [])
+                    st.markdown("**" + title + "（" + str(len(names)) + "人）**")
+                    st.write("、".join(names) if names else "なし")
+            except (ValueError, TypeError, AttributeError):
+                st.warning("抽選条件を表示できませんでした。")
 
 
 def apply_base_style():
