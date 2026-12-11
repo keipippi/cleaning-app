@@ -468,6 +468,9 @@ def prior_assignments(rows, day):
     # Actual adoption is not tracked: use latest generated table per earlier week.
     weeks = {}
     for stamp, schedule, conditions, event in rows:
+        if event == "penalty_reset":
+            weeks.clear()
+            continue
         if not schedule or event == "reset":
             continue
         try:
@@ -490,13 +493,16 @@ def get_or_generate(created_at, conditions, args):
     encoded = json.dumps(conditions, sort_keys=True, ensure_ascii=False)
     with history_lock():
         worksheet, rows = read_history()
-        generation = 0
+        generation = "0"
         cached = None
         for stamp, schedule, saved_conditions, event in rows:
             if stamp[:10] != day:
                 continue
-            if event == "reset":
-                generation += 1
+            if event in ("reset", "redraw"):
+                generation += "|" + (saved_conditions or stamp)
+                cached = None
+            elif event.startswith("redraw_condition:") and saved_conditions == encoded:
+                generation += "|" + event
                 cached = None
             elif event == "draw" and saved_conditions == encoded:
                 cached = schedule
@@ -516,6 +522,33 @@ def get_or_generate(created_at, conditions, args):
         df = make_schedule_dataframe(assigned, args["has_liquid"])
         worksheet.append_row([created_at, json.dumps(df.to_dict(orient="records"), ensure_ascii=False), encoded, "draw"], value_input_option="RAW", table_range="A2:D")
         return df, counts, warnings, unfilled, available
+
+
+def delete_history_entries(targets, today_only=False):
+    # Match full row values, not stale sheet row numbers.
+    with history_lock():
+        worksheet, rows = read_history()
+        today = datetime.now(JAPAN_TIME).date().isoformat()
+        indices = [i for i, row in enumerate(rows, 2)
+                   if row[1] and (row[0][:10] == today if today_only else tuple(row) in targets)]
+        if not indices:
+            return False
+        # Invalidate today's cached draws only if a current-day draw is removed.
+        # Preserve other current-day results for individual deletion.
+        if today_only:
+            worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"),
+                                  "", secrets.token_hex(16), "redraw"],
+                                 value_input_option="RAW", table_range="A2:D")
+        else:
+            for i in indices:
+                row = rows[i-2]
+                if row[0][:10] == today:
+                    worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"),
+                                          "", row[2], "redraw_condition:" + secrets.token_hex(16)],
+                                         value_input_option="RAW", table_range="A2:D")
+        for i in reversed(indices):
+            worksheet.delete_rows(i)
+        return True
 
 
 def show_admin_history() -> None:
@@ -556,29 +589,60 @@ def show_admin_history() -> None:
         st.error("履歴を読み込めませんでした。")
         return
 
-    confirm = st.checkbox("本日の抽選結果をリセットすることを確認")
-    if st.button("本日の抽選結果をリセット", disabled=not confirm):
-        try:
-            with history_lock():
-                worksheet, _ = read_history()
-                worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"), "", "", "reset"], value_input_option="RAW", table_range="A2:D")
-            st.success("リセットしました。過去の履歴は保持されます。")
-            st.rerun()
-        except Exception:
-            st.error("リセットに失敗しました。")
+    st.subheader("管理者操作")
+    with st.expander("本日の抽選履歴を削除"):
+        st.caption("本日の当番表をすべて削除し、次回は新しく抽選します。")
+        confirm = st.checkbox("本日の履歴を削除することを確認", key="delete_today_confirm")
+        if st.button("本日の履歴を削除", disabled=not confirm):
+            try:
+                if delete_history_entries(set(), today_only=True):
+                    st.rerun()
+                st.info("本日の抽選履歴はありません。")
+            except Exception:
+                logging.exception("Could not delete today's history.")
+                st.error("削除に失敗しました。")
+    with st.expander("ペナルティをリセット"):
+        st.caption("過去の当番表は残し、今後の新規抽選ではリセット前の履歴を考慮しません。保存済みの本日の結果は変わりません。")
+        confirm = st.checkbox("ペナルティをリセットすることを確認", key="penalty_reset_confirm")
+        if st.button("ペナルティをリセット", disabled=not confirm):
+            try:
+                with history_lock():
+                    worksheet, _ = read_history()
+                    worksheet.append_row([datetime.now(JAPAN_TIME).isoformat(timespec="seconds"), "", "", "penalty_reset"],
+                                         value_input_option="RAW", table_range="A2:D")
+                st.rerun()
+            except Exception:
+                logging.exception("Could not reset penalties.")
+                st.error("リセットに失敗しました。")
+    st.subheader("抽選履歴")
     if not rows:
         st.info("まだ履歴がありません。")
         return
 
-    for created_at, schedule, conditions, event in reversed(rows):
+    for index, (created_at, schedule, conditions, event) in reversed(list(enumerate(rows))):
+        if event == "redraw" or event.startswith("redraw_condition:"):
+            continue
         try:
             label = datetime.fromisoformat(created_at).astimezone(JAPAN_TIME).strftime("%Y/%m/%d %H:%M:%S")
         except (ValueError, TypeError):
             label = created_at
-        with st.expander(label + (" — リセット" if event == "reset" else "")):
+        suffix = {"reset": " — リセット", "penalty_reset": " — ペナルティリセット"}.get(event, "")
+        with st.expander(label + suffix):
+            if event == "penalty_reset":
+                st.caption("この時点より前の担当履歴はペナルティ計算から除外されます。")
+                continue
             if event == "reset":
                 st.caption("この時点で本日の抽選結果がリセットされました。")
                 continue
+            if schedule:
+                confirm = st.checkbox("この履歴を削除することを確認", key=f"delete_confirm_{index}")
+                if st.button("この履歴を削除", key=f"delete_row_{index}", disabled=not confirm):
+                    try:
+                        delete_history_entries({(created_at, schedule, conditions, event)})
+                        st.rerun()
+                    except Exception:
+                        logging.exception("Could not delete history entry.")
+                        st.error("削除に失敗しました。")
             st.markdown("**掃除当番表**")
             try:
                 table = pd.DataFrame(json.loads(schedule))
